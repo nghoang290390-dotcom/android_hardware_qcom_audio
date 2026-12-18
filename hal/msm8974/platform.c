@@ -549,6 +549,7 @@ static const char * device_table[SND_DEVICE_MAX] = {
     [SND_DEVICE_NONE] = "none",
     /* Playback sound devices */
     [SND_DEVICE_OUT_HANDSET] = "handset",
+    [SND_DEVICE_OUT_SPEAKER_AND_HANDSET] = "speaker-and-handset", /* KEY2_BOOMSOUND_V1 */
     [SND_DEVICE_OUT_SPEAKER] = "speaker",
     [SND_DEVICE_OUT_SPEAKER_EXTERNAL_1] = "speaker-ext-1",
     [SND_DEVICE_OUT_SPEAKER_EXTERNAL_2] = "speaker-ext-2",
@@ -858,6 +859,7 @@ static struct audio_fluence_mmsecns_config fluence_mmsecns_table = {TOPOLOGY_ID_
 static int acdb_device_table[SND_DEVICE_MAX] = {
     [SND_DEVICE_NONE] = -1,
     [SND_DEVICE_OUT_HANDSET] = 7,
+    [SND_DEVICE_OUT_SPEAKER_AND_HANDSET] = 14, /* KEY2_BOOMSOUND_V1: fallback; split uses 14+7 */
     [SND_DEVICE_OUT_SPEAKER] = 14,
     [SND_DEVICE_OUT_SPEAKER_EXTERNAL_1] = 130,
     [SND_DEVICE_OUT_SPEAKER_EXTERNAL_2] = 130,
@@ -1114,6 +1116,7 @@ struct name_to_index {
 /* Used to get index from parsed string */
 static struct name_to_index snd_device_name_index[SND_DEVICE_MAX] = {
     {TO_NAME_INDEX(SND_DEVICE_OUT_HANDSET)},
+    {TO_NAME_INDEX(SND_DEVICE_OUT_SPEAKER_AND_HANDSET)}, /* KEY2_BOOMSOUND_V1 */
     {TO_NAME_INDEX(SND_DEVICE_OUT_SPEAKER)},
     {TO_NAME_INDEX(SND_DEVICE_OUT_SPEAKER_EXTERNAL_1)},
     {TO_NAME_INDEX(SND_DEVICE_OUT_SPEAKER_EXTERNAL_2)},
@@ -2385,6 +2388,7 @@ static void set_platform_defaults(struct platform_data * my_data)
     backend_tag_table[SND_DEVICE_OUT_BT_SCO] = strdup("bt-sco");
     backend_tag_table[SND_DEVICE_OUT_BT_SCO_WB] = strdup("bt-sco-wb");
     backend_tag_table[SND_DEVICE_OUT_BT_SCO_SWB] = strdup("bt-sco-swb");
+    backend_tag_table[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] = strdup("speaker-and-handset"); /* KEY2_BOOMSOUND_V1 */
     backend_tag_table[SND_DEVICE_OUT_HDMI] = strdup("hdmi");
     backend_tag_table[SND_DEVICE_OUT_SPEAKER_AND_HDMI] = strdup("speaker-and-hdmi");
     backend_tag_table[SND_DEVICE_OUT_DISPLAY_PORT] = strdup("display-port");
@@ -2451,6 +2455,7 @@ static void set_platform_defaults(struct platform_data * my_data)
     backend_tag_table[SND_DEVICE_IN_CALL_PROXY] = strdup("call-proxy-in");
 
     hw_interface_table[SND_DEVICE_OUT_HANDSET] = strdup("SLIMBUS_0_RX");
+    hw_interface_table[SND_DEVICE_OUT_SPEAKER_AND_HANDSET] = strdup("TERT_MI2S_RX-and-INT0_MI2S_RX"); /* KEY2_BOOMSOUND_V1 */
     hw_interface_table[SND_DEVICE_OUT_SPEAKER] = strdup("SLIMBUS_0_RX");
     hw_interface_table[SND_DEVICE_OUT_SPEAKER_EXTERNAL_1] = strdup("SLIMBUS_0_RX");
     hw_interface_table[SND_DEVICE_OUT_SPEAKER_EXTERNAL_2] = strdup("SLIMBUS_0_RX");
@@ -6093,7 +6098,19 @@ int platform_split_snd_device(void *platform,
      * If wired headset/headphones/line devices share the same backend
      * with speaker/earpiece this routine returns -EINVAL.
      */
-    if (snd_device == SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES &&
+    /* KEY2_BOOMSOUND_V1: split for independent ACDB and physical audio backends. */
+    if (snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET &&
+        !platform_check_backends_match(SND_DEVICE_OUT_SPEAKER, SND_DEVICE_OUT_HANDSET)) {
+        *num_devices = 2;
+        if (my_data->is_vbat_speaker)
+            new_snd_devices[0] = SND_DEVICE_OUT_SPEAKER_VBAT;
+        else if (my_data->is_wsa_speaker)
+            new_snd_devices[0] = SND_DEVICE_OUT_SPEAKER_WSA;
+        else
+            new_snd_devices[0] = SND_DEVICE_OUT_SPEAKER;
+        new_snd_devices[1] = SND_DEVICE_OUT_HANDSET;
+        ret = 0;
+    } else if (snd_device == SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES &&
         !platform_check_backends_match(SND_DEVICE_OUT_SPEAKER, SND_DEVICE_OUT_HEADPHONES)) {
         *num_devices = 2;
          if (my_data->is_vbat_speaker)
@@ -6845,6 +6862,17 @@ snd_device_t platform_get_output_snd_device(void *platform, struct stream_out *o
     } else if (compare_device_type(&devices, AUDIO_DEVICE_OUT_SPEAKER_SAFE)) {
         snd_device = SND_DEVICE_OUT_SPEAKER_SAFE;
     } else if (compare_device_type(&devices, AUDIO_DEVICE_OUT_SPEAKER)) {
+        /* KEY2_BOOMSOUND_V1: opt-in experiment, disabled after each reboot. */
+        if (mode == AUDIO_MODE_NORMAL && uc_type == PCM_PLAYBACK &&
+            !voice_check_voicecall_usecases_active(adev) &&
+            !voice_extn_compress_voip_is_active(adev) &&
+            !audio_extn_hfp_is_active(adev) &&
+            !my_data->external_spk_1 && !my_data->external_spk_2 &&
+            property_get_bool("vendor.boomsound.enabled", false)) {
+            snd_device = SND_DEVICE_OUT_SPEAKER_AND_HANDSET;
+            ALOGI("KEY2 BoomSound v1: speaker-and-handset route selected");
+            goto exit;
+        }
         if (my_data->external_spk_1)
             snd_device = SND_DEVICE_OUT_SPEAKER_EXTERNAL_1;
         else if (my_data->external_spk_2)
